@@ -347,6 +347,7 @@ class TestMain(unittest.TestCase):
     exit_code = main_mod.run_pipeline("dummy_config.json")
     self.assertEqual(exit_code, 0)
     mock_gcp_cls.assert_called_once()
+    mock_pwd_mgr.assert_called_once_with(gcp=mock_gcp_cls.return_value)
     mock_pwd_mgr.return_value.reset_esxi_inventory_passwords.assert_called_once()
 
   @mock.patch("vcf_deployer.main.load_config")

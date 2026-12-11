@@ -135,6 +135,8 @@ class TestConstants(unittest.TestCase):
     self.assertEqual(
         constants.GCPClientDefaults.STAGING_COMPUTE_API_VERSION, "staging_v1"
     )
+    self.assertEqual(constants.GCPClientDefaults.METADATA_RETRY_ATTEMPTS, 3)
+    self.assertEqual(constants.GCPClientDefaults.METADATA_RETRY_BASE_DELAY, 0.5)
 
   def test_validation_rules(self):
     """Verifies validation tags, labels, and password policy constants."""
@@ -200,7 +202,7 @@ class TestConstants(unittest.TestCase):
     )
 
   def test_vsan_constants(self):
-    """Verifies vSAN storage pool strings, VDQ command, and default policies."""
+    """Verifies vSAN storage pool strings, SOAP paths, and default policies."""
     self.assertEqual(
         constants.VSANConstants.ELIGIBLE_FOR_STORAGE_POOL,
         "eligible for use by storage pool",
@@ -210,6 +212,24 @@ class TestConstants(unittest.TestCase):
         "in-use for storage pool",
     )
     self.assertEqual(constants.VSANConstants.VDQ_COMMAND, "/sbin/vdq -q")
+    self.assertEqual(
+        constants.VSANConstants.STORAGE_POOL_DISK_STATE_ELIGIBLE, "eligible"
+    )
+    self.assertEqual(
+        constants.VSANConstants.STORAGE_POOL_DISK_STATE_IN_USE, "inuse"
+    )
+    self.assertEqual(constants.VSANConstants.SDK_SOAP_PATH, "/sdk")
+    self.assertEqual(constants.VSANConstants.VSAN_SOAP_PATH, "/vsan")
+    self.assertEqual(
+        constants.VSANConstants.ESXCLI_SOAP_VERSION, "urn:vim25/5.0"
+    )
+    self.assertEqual(constants.VSANConstants.ESXCLI_SOAP_TIMEOUT_SECONDS, 300)
+    self.assertEqual(
+        constants.VSANConstants.VSAN_API_READY_TIMEOUT_SECONDS, 60
+    )
+    self.assertEqual(
+        constants.VSANConstants.VSAN_API_READY_POLL_INTERVAL_SECONDS, 5
+    )
     self.assertEqual(len(constants.VSANConstants.DEFAULT_VSAN_POLICIES), 5)
 
   def test_vm_deployer_defaults(self):
@@ -251,13 +271,47 @@ class TestConstants(unittest.TestCase):
     )
 
   def test_password_reset_defaults(self):
-    """Verifies password reset defaults."""
+    """Verifies password reset defaults and 9.1.2+ SSH key bootstrap constants."""
     self.assertEqual(
         constants.PasswordResetDefaults.DEFAULT_INITIAL_SECRET,
         "google1!",
     )
     self.assertEqual(constants.PasswordResetDefaults.DEFAULT_BATCH_SIZE, 10)
     self.assertEqual(constants.PasswordResetDefaults.DEFAULT_ROOT_USER, "root")
+    self.assertEqual(
+        constants.PasswordResetDefaults.ROOT_LOCKED_MIN_VERSION, (9, 1, 2)
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.BOOTSTRAP_SSH_KEY_METADATA_ATTR,
+        "smve-root-bootstrap-ssh-key",
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.PASSWD_ROOT_COMMAND, "passwd root"
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.FINISH_ROOT_BOOTSTRAP_COMMAND,
+        "/etc/init.d/smve_startup finish-root-bootstrap",
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.FINISH_ROOT_BOOTSTRAP_LOCKED_EXIT_CODE,
+        3,
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.FINISH_ROOT_BOOTSTRAP_STATE_UNREADABLE_EXIT_CODE,
+        4,
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.FINISH_ROOT_BOOTSTRAP_RETRYABLE_EXIT_CODES,
+        (5, 6),
+    )
+    self.assertEqual(
+        constants.PasswordResetDefaults.BOOTSTRAP_SSH_MAX_OUTPUT_BYTES, 65536
+    )
+    self.assertFalse(
+        hasattr(
+            constants.PasswordResetDefaults, "ENABLE_SSH_PASSWORD_LOGIN_SCRIPT"
+        )
+    )
 
   def test_offline_depot_defaults(self):
     """Verifies OfflineDepotDefaults constants and template structures."""

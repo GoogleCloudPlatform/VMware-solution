@@ -746,6 +746,196 @@ class GCPClient:
       self._handle_gcp_exception("Compute Set Labels", instance_name, exc)
       raise
 
+  def _handle_metadata_exception(
+      self, operation: str, instance_name: str, exc: Exception
+  ) -> None:
+    """Translates Compute metadata exceptions with actionable IAM hints."""
+    if isinstance(exc, (models.ValidationError, models.NonRetryableError)):
+      raise exc
+    if gcp_exceptions and isinstance(exc, gcp_exceptions.GoogleAPICallError):
+      code = getattr(exc, "code", None)
+      if code == 403:
+        raise models.NonRetryableError(
+            f"GCP Terminal Error [403] during {operation} on '{instance_name}':"
+            f" {exc.message}. Ensure the script runner identity has"
+            " 'roles/compute.admin' and 'roles/iam.serviceAccountUser'"
+            " (iam.serviceAccounts.actAs on the ESXi instance service account)."
+        ) from exc
+    self._handle_gcp_exception(operation, instance_name, exc)
+
+  def set_instance_metadata_item(
+      self,
+      project: str,
+      zone: str,
+      instance_name: str,
+      key: str,
+      value: str,
+  ) -> None:
+    """Sets or updates a single attribute in a GCE instance's own metadata.
+
+    Performs a read-modify-write cycle using the instance metadata fingerprint,
+    preserving all existing metadata attributes and retrying on concurrent
+    fingerprint conflicts. Never modifies project-wide metadata.
+
+    Args:
+        project: GCP Project ID.
+        zone: Compute Engine availability zone.
+        instance_name: Short GCE instance name.
+        key: Instance metadata attribute key.
+        value: Instance metadata attribute value.
+    """
+    if not self._compute_client:
+      self._init_compute_client()
+
+    def _attempt_set() -> None:
+      try:
+        inst = self._compute_client.get(  # type: ignore
+            project=project, zone=zone, instance=instance_name
+        )
+        raw_meta = getattr(inst, "metadata", None)
+        fingerprint = str(getattr(raw_meta, "fingerprint", "") or "")
+        existing_items = list(getattr(raw_meta, "items", None) or [])
+
+        updated_items = []
+        replaced = False
+        for item in existing_items:
+          item_key = getattr(item, "key", None)
+          if item_key == key:
+            existing_val = getattr(item, "value", "") or ""
+            if existing_val != value:
+              logger.warning(
+                  "Instance metadata attribute '%s' already exists on '%s';"
+                  " overwriting prior value.",
+                  key,
+                  instance_name,
+              )
+            updated_items.append(compute_v1.Items(key=key, value=value))
+            replaced = True
+          else:
+            updated_items.append(
+                compute_v1.Items(
+                    key=item_key or "",
+                    value=getattr(item, "value", "") or "",
+                )
+            )
+        if not replaced:
+          updated_items.append(compute_v1.Items(key=key, value=value))
+
+        metadata_res = compute_v1.Metadata(
+            fingerprint=fingerprint, items=updated_items
+        )
+        op = self._compute_client.set_metadata(  # type: ignore
+            project=project,
+            zone=zone,
+            instance=instance_name,
+            metadata_resource=metadata_res,
+        )
+        op.result(
+            timeout=constants.GCPClientDefaults.OPERATION_TIMEOUT_SECONDS
+        )
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self._handle_metadata_exception(
+            "Compute Set Metadata", instance_name, exc
+        )
+
+    self._execute_with_retry(
+        operation=_attempt_set,
+        max_attempts=constants.GCPClientDefaults.METADATA_RETRY_ATTEMPTS,
+        base_delay=constants.GCPClientDefaults.METADATA_RETRY_BASE_DELAY,
+        operation_name=f"Set Metadata '{key}' on '{instance_name}'",
+    )
+    logger.info(
+        "Successfully set instance metadata attribute '%s' on '%s'.",
+        key,
+        instance_name,
+    )
+
+  def remove_instance_metadata_item(
+      self,
+      project: str,
+      zone: str,
+      instance_name: str,
+      key: str,
+  ) -> None:
+    """Removes a single attribute from a GCE instance's own metadata.
+
+    No-ops cleanly if the attribute is already absent. Preserves all other
+    instance metadata attributes and retries on concurrent fingerprint
+    conflicts.
+
+    Args:
+        project: GCP Project ID.
+        zone: Compute Engine availability zone.
+        instance_name: Short GCE instance name.
+        key: Instance metadata attribute key to remove.
+    """
+    if not self._compute_client:
+      self._init_compute_client()
+
+    def _attempt_remove() -> bool:
+      try:
+        inst = self._compute_client.get(  # type: ignore
+            project=project, zone=zone, instance=instance_name
+        )
+        raw_meta = getattr(inst, "metadata", None)
+        fingerprint = str(getattr(raw_meta, "fingerprint", "") or "")
+        existing_items = list(getattr(raw_meta, "items", None) or [])
+
+        kept_items = []
+        found = False
+        for item in existing_items:
+          item_key = getattr(item, "key", None)
+          if item_key == key:
+            found = True
+            continue
+          kept_items.append(
+              compute_v1.Items(
+                  key=item_key or "",
+                  value=getattr(item, "value", "") or "",
+              )
+          )
+
+        if not found:
+          logger.debug(
+              "Instance metadata attribute '%s' not present on '%s'; skipping"
+              " removal.",
+              key,
+              instance_name,
+          )
+          return False
+
+        metadata_res = compute_v1.Metadata(
+            fingerprint=fingerprint, items=kept_items
+        )
+        op = self._compute_client.set_metadata(  # type: ignore
+            project=project,
+            zone=zone,
+            instance=instance_name,
+            metadata_resource=metadata_res,
+        )
+        op.result(
+            timeout=constants.GCPClientDefaults.OPERATION_TIMEOUT_SECONDS
+        )
+        return True
+      except Exception as exc:  # pylint: disable=broad-exception-caught
+        self._handle_metadata_exception(
+            "Compute Remove Metadata", instance_name, exc
+        )
+        raise
+
+    removed = self._execute_with_retry(
+        operation=_attempt_remove,
+        max_attempts=constants.GCPClientDefaults.METADATA_RETRY_ATTEMPTS,
+        base_delay=constants.GCPClientDefaults.METADATA_RETRY_BASE_DELAY,
+        operation_name=f"Remove Metadata '{key}' on '{instance_name}'",
+    )
+    if removed:
+      logger.info(
+          "Successfully removed instance metadata attribute '%s' on '%s'.",
+          key,
+          instance_name,
+      )
+
   def get_forwarding_rule_ip(self, project: str, region: str, name: str) -> str:
     """Resolves IP address from a GCP Compute Engine Forwarding Rule.
 

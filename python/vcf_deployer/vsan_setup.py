@@ -1,13 +1,15 @@
 """Phase 3b: vSAN Setup module.
 
 Handles automated vSAN Express Storage Architecture (ESA) cluster init,
-interactive SSH disk hardware discovery (queryVDQViaSSH pattern), bulk storage
-disk claiming (claimDisksInBulk pattern), and default storage policy binding.
+port 443 SOAP disk eligibility discovery (`/vsan` `QueryDisksForVsan`), bulk
+storage pool disk claiming (`esxcli vsan storagepool add` over SOAP), and
+default storage policy binding (`esxcli vsan policy setdefault` over SOAP)
+without requiring SSH password authentication.
 """
 
-import json
 import logging
-from typing import Dict, List, Tuple
+import time
+from typing import Any, List, Set, Tuple
 
 from clients import esxi_client as esxi_client_mod
 import constants
@@ -30,15 +32,15 @@ class VSANManager:
   def setup_vsan(self) -> None:
     """Executes Phase 3b vSAN ESA cluster initialization and storage disk claim.
 
-    Step A: Checks cluster active state via CLI (vsan cluster get). If active,
-            skips init; otherwise executes vsan cluster new -x true.
-    Step B: Runs SSH disk discovery (/sbin/vdq -q), partitioning devices into
-            In-Use Disks and Eligible Disks.
+    Step A: Checks cluster active state via SOAP esxcli (vsan cluster get). If
+            active, skips init; otherwise executes vsan cluster new -x true.
+    Step B: Queries vSAN ESA disk states via ESXi's /vsan SOAP API
+            (QueryDisksForVsan), partitioning devices into In-Use and Eligible.
     Step C: If eligible drives exist, compiles a single batch command to claim
-            all disks concurrently (vsan storagepool add -d naa...). Skips
-            cleanly if all disks are in use.
-    Step D: Assigns hardcoded default VM storage policies via vsan policy
-            setdefault matching preparednode.go specification.
+            all disks concurrently (vsan storagepool add -d ...). Skips cleanly
+            if all disks are already in use.
+    Step D: Assigns default VM storage policies via SOAP esxcli
+            (vsan policy setdefault).
 
     Raises:
         models.DeployerError: If cluster creation or storage claiming fails.
@@ -48,8 +50,8 @@ class VSANManager:
     # Step 0 & A: Idempotency check and cluster instantiation
     self._check_and_init_cluster()
 
-    # Step B: SSH Disk Discovery (queryVDQViaSSH pattern)
-    eligible_disks, in_use_disks = self._query_vdq_via_ssh()
+    # Step B: Port 443 /vsan API Disk Discovery
+    eligible_disks, in_use_disks = self._query_storage_pool_disks()
 
     logger.info(
         "Disk discovery complete: Found %d already in-use and %d eligible for"
@@ -58,7 +60,7 @@ class VSANManager:
         len(eligible_disks),
     )
 
-    # Step C: Bulk Disk Claiming (claimDisksInBulk pattern)
+    # Step C: Bulk Disk Claiming
     if not eligible_disks:
       if in_use_disks:
         logger.info(
@@ -74,14 +76,14 @@ class VSANManager:
         )
     else:
       logger.info(
-          "Step C: Found %d eligible disk(s). Claiming via esxcli...",
+          "Step C: Found %d eligible disk(s). Claiming via SOAP esxcli...",
           len(eligible_disks),
       )
       self._claim_disks_in_bulk(eligible_disks)
 
-    # Step D: Hardcoded Policy Binding (matching preparednode.go specification)
+    # Step D: Default Policy Binding via SOAP esxcli
     logger.info(
-        "Step D: Configuring %d hardcoded vSAN policies via esxcli...",
+        "Step D: Configuring %d default vSAN policies via SOAP esxcli...",
         len(constants.VSANConstants.DEFAULT_VSAN_POLICIES),
     )
     for p in constants.VSANConstants.DEFAULT_VSAN_POLICIES:
@@ -89,51 +91,126 @@ class VSANManager:
 
     logger.info("vSAN ESA cluster configuration completed successfully.")
 
+  @staticmethod
+  def _is_cluster_enabled(rows: List[Any]) -> bool:
+    """Returns True if SOAP `esxcli vsan cluster get` rows indicate enabled."""
+    for row in rows or []:
+      if isinstance(row, dict):
+        for key, val in row.items():
+          if str(key).strip().lower() == "enabled":
+            if isinstance(val, list):
+              if any(str(v).strip().lower() == "true" for v in val):
+                return True
+            elif str(val).strip().lower() == "true":
+              return True
+      else:
+        text = str(row).lower()
+        if "enabled: true" in text or "enabled:true" in text:
+          return True
+    return False
+
   def _check_and_init_cluster(self) -> None:
-    """Checks cluster status via esxcli; instantiates ESA cluster if needed."""
-    logger.info("Checking vSAN cluster status...")
-    out = self.esxi.execute_esxcli(["vsan", "cluster", "get"])
-    is_enabled = "enabled: true" in out.lower() or "enabled:true" in out.lower()
+    """Checks cluster status via SOAP esxcli; instantiates ESA cluster if needed."""
+    logger.info("Checking vSAN cluster status via SOAP esxcli...")
+    is_enabled = False
+    try:
+      rows = self.esxi.execute_esxcli_soap(["vsan", "cluster", "get"])
+      is_enabled = self._is_cluster_enabled(rows)
+    except models.NonRetryableError as exc:
+      lower_err = str(exc).lower()
+      if "not enabled" in lower_err or "not in a vsan" in lower_err:
+        logger.info(
+            "vSAN cluster get reported vSAN is not enabled (%s); initializing.",
+            exc,
+        )
+        is_enabled = False
+      else:
+        raise
+
     if is_enabled:
       logger.info("vSAN cluster is already enabled. Skipping initialization.")
     else:
-      logger.info("Step A: Initializing vSAN ESA...")
-      self.esxi.execute_esxcli(["vsan", "cluster", "new", "-x"])
+      logger.info("Step A: Initializing vSAN ESA via SOAP esxcli...")
+      self.esxi.execute_esxcli_soap(["vsan", "cluster", "new", "-x", "true"])
 
-  def _query_vdq_via_ssh(self) -> Tuple[List[str], List[str]]:
-    """Runs /sbin/vdq -q over SSH and parses output into eligible/in-use lists.
+  def _get_claimed_storage_pool_devices(self) -> Set[str]:
+    """Returns canonical device names currently mounted in vSAN storage pool."""
+    try:
+      rows = self.esxi.execute_esxcli_soap(["vsan", "storagepool", "list"])
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.debug(
+          "Could not cross-check 'vsan storagepool list' during disk"
+          " discovery: %s",
+          exc,
+      )
+      return set()
+    claimed: Set[str] = set()
+    for row in rows or []:
+      if isinstance(row, dict):
+        for field in ("Device", "DisplayName"):
+          val = str(row.get(field) or "").strip()
+          if val:
+            claimed.add(val)
+    return claimed
+
+  def _query_storage_pool_disks(
+      self,
+      ready_timeout_seconds: int = (
+          constants.VSANConstants.VSAN_API_READY_TIMEOUT_SECONDS
+      ),
+      poll_interval_seconds: int = (
+          constants.VSANConstants.VSAN_API_READY_POLL_INTERVAL_SECONDS
+      ),
+  ) -> Tuple[List[str], List[str]]:
+    """Queries eligible and in-use ESA storage pool disks via /vsan SOAP API.
+
+    Polls transiently unavailable `/vsan` responses (HTTP 503 while `vsanmgmtd`
+    finishes starting immediately after `vsan cluster new -x true`) and
+    cross-checks against `vsan storagepool list` so disks already claimed are
+    never re-submitted even while `vsanmgmtd`'s disk cache refreshes.
 
     Returns:
-        Tuple of (eligible_disks, in_use_disks) device name lists.
+        Tuple of (eligible_disks, in_use_disks) canonical device name lists.
     """
     logger.info(
-        "Step B: Fetching eligible disks via SSH using %s...",
-        constants.VSANConstants.VDQ_COMMAND,
+        "Step B: Fetching eligible storage pool disks via ESXi /vsan API..."
     )
-    out = self.esxi.execute_ssh_command(constants.VSANConstants.VDQ_COMMAND)
-    try:
-      raw_disks = json.loads(out)
-    except Exception as exc:
-      raise models.NonRetryableError(
-          f"Failed to decode /sbin/vdq -q output: {exc}"
-      ) from exc
+    deadline = time.monotonic() + ready_timeout_seconds
+    attempt = 0
+    while True:
+      attempt += 1
+      try:
+        eligible_disks, in_use_disks = (
+            self.esxi.query_vsan_storage_pool_disks()
+        )
+        break
+      except models.RetryableError as exc:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+          raise
+        sleep_s = min(poll_interval_seconds, remaining)
+        logger.info(
+            "ESXi /vsan API not ready yet (attempt %d): %s. Retrying in"
+            " %.1fs...",
+            attempt,
+            exc,
+            sleep_s,
+        )
+        time.sleep(sleep_s)
 
-    eligible_disks: List[str] = []
-    in_use_disks: List[str] = []
-
-    for disk in raw_disks:
-      state = (
-          str(disk.get("StoragePoolState") or disk.get("State") or "")
-          .strip()
-          .lower()
-      )
-      name = str(disk.get("Name") or "").strip()
-      if not name:
-        continue
-      if state == constants.VSANConstants.ELIGIBLE_FOR_STORAGE_POOL:
-        eligible_disks.append(name)
-      elif state == constants.VSANConstants.IN_USE_FOR_STORAGE_POOL:
-        in_use_disks.append(name)
+    if eligible_disks:
+      claimed = self._get_claimed_storage_pool_devices()
+      if claimed:
+        still_eligible: List[str] = []
+        merged_in_use: List[str] = list(in_use_disks)
+        for disk in eligible_disks:
+          if disk in claimed:
+            if disk not in merged_in_use:
+              merged_in_use.append(disk)
+          else:
+            still_eligible.append(disk)
+        eligible_disks = still_eligible
+        in_use_disks = merged_in_use
 
     return eligible_disks, in_use_disks
 
@@ -141,7 +218,7 @@ class VSANManager:
     """Compiles a single consolidated batch command to claim disks concurrently.
 
     Args:
-        eligible_disks: List of disk device names (e.g. naa.6000c29...).
+        eligible_disks: List of disk device names (e.g. eui.0000... or naa...).
     """
     args = ["vsan", "storagepool", "add"]
     for disk in eligible_disks:
@@ -149,13 +226,13 @@ class VSANManager:
     logger.info(
         "Claiming %d disks in a single bulk operation...", len(eligible_disks)
     )
-    self.esxi.execute_esxcli(args)
+    self.esxi.execute_esxcli_soap(args)
     logger.info("All disks successfully added to the Storage Pool.")
 
   def _bind_default_policies(self, policy_class: str, policy_name: str) -> None:
-    """Assigns requested storage policies using esxcli vsan policy setdefault."""
+    """Assigns requested storage policies using SOAP esxcli."""
     logger.info("Setting policy for %s...", policy_class)
-    self.esxi.execute_esxcli(
+    self.esxi.execute_esxcli_soap(
         ["vsan", "policy", "setdefault", "-c", policy_class, "-p", policy_name]
     )
 

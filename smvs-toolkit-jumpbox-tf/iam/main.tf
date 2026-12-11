@@ -81,13 +81,15 @@ resource "google_project_iam_member" "jumpbox_ssh_user_roles" {
 # IAM Bindings for Jumpbox Script Runner Identity
 # Roles granted:
 #   - roles/secretmanager.secretAccessor (to retrieve passwords from GCP Secret Manager)
-#   - roles/compute.admin (to query/manage GCE bare metal host state)
+#   - roles/compute.admin (to query/manage GCE bare metal host state and instance metadata)
+#   - roles/iam.serviceAccountUser (iam.serviceAccounts.actAs, required to update instance metadata on hosts with attached service accounts)
 #   - roles/resourcemanager.projectIamAdmin (to grant required permissions to Drift Manager P4SA)
 # ------------------------------------------------------------------------------
 resource "google_project_iam_member" "jumpbox_script_runner_roles" {
   for_each = toset([
     "roles/secretmanager.secretAccessor",
     "roles/compute.admin",
+    "roles/iam.serviceAccountUser",
     "roles/resourcemanager.projectIamAdmin"
   ])
 

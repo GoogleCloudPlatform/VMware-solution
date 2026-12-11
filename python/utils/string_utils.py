@@ -113,6 +113,12 @@ def audit_password(
   Raises:
       models.ValidationError: If string lengths or character categories fail.
   """
+  if any(ord(c) < 0x20 or ord(c) == 0x7F for c in pwd):
+    raise models.ValidationError(
+        f"Secret '{name}' fails validation: password must not contain control"
+        " characters or newlines."
+    )
+
   length = len(pwd)
   if length < min_len or (max_len > 0 and length > max_len):
     raise models.ValidationError(

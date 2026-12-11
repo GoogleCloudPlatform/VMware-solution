@@ -329,7 +329,7 @@ def run_pipeline(
     # ======================================================================
     # Phase 2: ESXi Inventory Root Password Reset
     # ======================================================================
-    pwd_mgr = password_resetter.PasswordResetter()
+    pwd_mgr = password_resetter.PasswordResetter(gcp=gcp_cli)
     retry_with_backoff(pwd_mgr.reset_esxi_inventory_passwords, context=ctx)
 
     # ======================================================================
