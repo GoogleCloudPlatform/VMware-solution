@@ -129,6 +129,8 @@ class GCPClientDefaults:
   DEFAULT_SECRET_VERSION = "versions/latest"
   NON_RETRYABLE_HTTP_CODES: Tuple[int, ...] = (400, 401, 403, 404)
   RETRYABLE_HTTP_CODES: Tuple[int, ...] = (429, 500, 502, 503, 504)
+  METADATA_RETRY_ATTEMPTS = 3
+  METADATA_RETRY_BASE_DELAY = 0.5
 
 
 class DriftManagerDefaults:
@@ -238,6 +240,19 @@ class VSANConstants:
   IN_USE_FOR_STORAGE_POOL = "in-use for storage pool"
   VDQ_COMMAND = "/sbin/vdq -q"
 
+  # vSAN ESA storagePoolDiskState values from /vsan QueryDisksForVsan API.
+  STORAGE_POOL_DISK_STATE_ELIGIBLE = "eligible"
+  STORAGE_POOL_DISK_STATE_IN_USE = "inuse"
+  SDK_SOAP_PATH = "/sdk"
+  VSAN_SOAP_PATH = "/vsan"
+  ESXCLI_SOAP_VERSION = "urn:vim25/5.0"
+  # Bulk 12-disk NVMe `vsan storagepool add` can take >60s on Z3 metal hosts.
+  ESXCLI_SOAP_TIMEOUT_SECONDS = 300
+  # Right after `vsan cluster new -x true`, vsanmgmtd takes several seconds to
+  # bind /vsan behind rhttpproxy (returning transient HTTP 503).
+  VSAN_API_READY_TIMEOUT_SECONDS = 60
+  VSAN_API_READY_POLL_INTERVAL_SECONDS = 5
+
   DEFAULT_VSAN_POLICIES: List[Dict[str, str]] = [
       {
           "type": "cluster",
@@ -294,6 +309,26 @@ class OVFPropertyKeys:
 class PasswordResetDefaults:
   """Defaults for Phase 2 ESXi inventory root password reset."""
 
+  # Legacy initial root password baked into ESXi 9.1.1 images only.
   DEFAULT_INITIAL_SECRET = "google1!"
   DEFAULT_BATCH_SIZE = 10
   DEFAULT_ROOT_USER = "root"
+
+  # ESXi 9.1.2+ images ship with root locked and SSH password login disabled,
+  # requiring one-time SSH public-key bootstrap via instance metadata.
+  ROOT_LOCKED_MIN_VERSION: Tuple[int, int, int] = (9, 1, 2)
+  BOOTSTRAP_SSH_KEY_METADATA_ATTR = "smve-root-bootstrap-ssh-key"
+  BOOTSTRAP_SSH_POLL_INTERVAL_SECONDS = 5
+  BOOTSTRAP_SSH_POLL_TIMEOUT_SECONDS = 180
+  BOOTSTRAP_SSH_CONNECT_TIMEOUT_SECONDS = 15
+  BOOTSTRAP_SSH_COMMAND_TIMEOUT_SECONDS = 60
+  BOOTSTRAP_SSH_MAX_OUTPUT_BYTES = 65536
+  PASSWD_ROOT_COMMAND = "passwd root"
+  FINISH_ROOT_BOOTSTRAP_COMMAND = (
+      "/etc/init.d/smve_startup finish-root-bootstrap"
+  )
+  FINISH_ROOT_BOOTSTRAP_MAX_ATTEMPTS = 3
+  FINISH_ROOT_BOOTSTRAP_RETRY_DELAY_SECONDS = 2
+  FINISH_ROOT_BOOTSTRAP_LOCKED_EXIT_CODE = 3
+  FINISH_ROOT_BOOTSTRAP_STATE_UNREADABLE_EXIT_CODE = 4
+  FINISH_ROOT_BOOTSTRAP_RETRYABLE_EXIT_CODES: Tuple[int, ...] = (5, 6)

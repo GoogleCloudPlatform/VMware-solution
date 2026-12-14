@@ -1392,6 +1392,236 @@ class TestGCPClient(unittest.TestCase):
       # base_delay * (2 ** 0) = 10.0, capped at max_delay = 5.0
       mock_sleep.assert_called_once_with(5.0)
 
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_set_instance_metadata_item_adds_key_preserving_existing(
+      self, mock_compute
+  ):
+    """Verifies adding an instance metadata attribute preserves existing items."""
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_compute.Items.side_effect = lambda key, value: {
+        "key": key,
+        "value": value,
+    }
+    mock_compute.Metadata.side_effect = lambda fingerprint, items: {
+        "fingerprint": fingerprint,
+        "items": items,
+    }
+
+    existing_item = mock.MagicMock(key="existing-attr", value="keep-me")
+    mock_inst = mock.MagicMock()
+    mock_inst.metadata.fingerprint = "meta_fp_1"
+    mock_inst.metadata.items = [existing_item]
+    mock_compute_inst.get.return_value = mock_inst
+    mock_op = mock.MagicMock()
+    mock_compute_inst.set_metadata.return_value = mock_op
+
+    self.client.set_instance_metadata_item(
+        project="p",
+        zone="z",
+        instance_name="esxi-1",
+        key="smve-root-bootstrap-ssh-key",
+        value="ecdsa-sha2-nistp256 AAAAtest",
+    )
+
+    mock_compute_inst.set_metadata.assert_called_once_with(
+        project="p",
+        zone="z",
+        instance="esxi-1",
+        metadata_resource={
+            "fingerprint": "meta_fp_1",
+            "items": [
+                {"key": "existing-attr", "value": "keep-me"},
+                {
+                    "key": "smve-root-bootstrap-ssh-key",
+                    "value": "ecdsa-sha2-nistp256 AAAAtest",
+                },
+            ],
+        },
+    )
+    mock_op.result.assert_called_once_with(timeout=60)
+
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_set_instance_metadata_item_replaces_existing_key(self, mock_compute):
+    """Verifies updating an existing instance metadata key replaces it in place."""
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_compute.Items.side_effect = lambda key, value: {
+        "key": key,
+        "value": value,
+    }
+    mock_compute.Metadata.side_effect = lambda fingerprint, items: {
+        "fingerprint": fingerprint,
+        "items": items,
+    }
+
+    existing_item = mock.MagicMock(
+        key="smve-root-bootstrap-ssh-key", value="old-key"
+    )
+    mock_inst = mock.MagicMock()
+    mock_inst.metadata.fingerprint = "meta_fp_2"
+    mock_inst.metadata.items = [existing_item]
+    mock_compute_inst.get.return_value = mock_inst
+    mock_compute_inst.set_metadata.return_value = mock.MagicMock()
+
+    self.client.set_instance_metadata_item(
+        project="p",
+        zone="z",
+        instance_name="esxi-1",
+        key="smve-root-bootstrap-ssh-key",
+        value="new-key",
+    )
+
+    mock_compute_inst.set_metadata.assert_called_once_with(
+        project="p",
+        zone="z",
+        instance="esxi-1",
+        metadata_resource={
+            "fingerprint": "meta_fp_2",
+            "items": [{"key": "smve-root-bootstrap-ssh-key", "value": "new-key"}],
+        },
+    )
+
+  @mock.patch("time.sleep")
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_set_instance_metadata_item_retries_on_fingerprint_conflict(
+      self, mock_compute, mock_sleep
+  ):
+    """Verifies set_instance_metadata_item retries with a fresh GET on conflict."""
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_compute.Items.side_effect = lambda key, value: {
+        "key": key,
+        "value": value,
+    }
+    mock_compute.Metadata.side_effect = lambda fingerprint, items: {
+        "fingerprint": fingerprint,
+        "items": items,
+    }
+
+    inst_v1 = mock.MagicMock()
+    inst_v1.metadata.fingerprint = "stale_fp"
+    inst_v1.metadata.items = []
+    inst_v2 = mock.MagicMock()
+    inst_v2.metadata.fingerprint = "fresh_fp"
+    inst_v2.metadata.items = []
+    mock_compute_inst.get.side_effect = [inst_v1, inst_v2]
+
+    mock_op = mock.MagicMock()
+    mock_compute_inst.set_metadata.side_effect = [
+        RuntimeError("412 Precondition Failed: fingerprint mismatch"),
+        mock_op,
+    ]
+
+    self.client.set_instance_metadata_item(
+        project="p",
+        zone="z",
+        instance_name="esxi-1",
+        key="smve-root-bootstrap-ssh-key",
+        value="ecdsa-sha2-nistp256 AAAAtest",
+    )
+
+    self.assertEqual(mock_compute_inst.get.call_count, 2)
+    self.assertEqual(mock_compute_inst.set_metadata.call_count, 2)
+    mock_sleep.assert_called_once()
+    mock_op.result.assert_called_once_with(timeout=60)
+
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_set_instance_metadata_item_403_mentions_act_as(self, mock_compute):
+    """Verifies HTTP 403 on set_metadata raises NonRetryableError with IAM hint."""
+
+    class FakeGoogleAPICallError(Exception):
+
+      def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_inst = mock.MagicMock()
+    mock_inst.metadata.fingerprint = "fp"
+    mock_inst.metadata.items = []
+    mock_compute_inst.get.return_value = mock_inst
+    mock_compute_inst.set_metadata.side_effect = FakeGoogleAPICallError(
+        403, "Required 'iam.serviceAccounts.actAs' permission"
+    )
+
+    with mock.patch("clients.gcp_client.gcp_exceptions") as mock_gcp_exc:
+      mock_gcp_exc.GoogleAPICallError = FakeGoogleAPICallError
+      with self.assertRaises(models.NonRetryableError) as ctx:
+        self.client.set_instance_metadata_item(
+            project="p",
+            zone="z",
+            instance_name="esxi-1",
+            key="smve-root-bootstrap-ssh-key",
+            value="ecdsa-sha2-nistp256 AAAAtest",
+        )
+    self.assertIn("roles/iam.serviceAccountUser", str(ctx.exception))
+    self.assertIn("iam.serviceAccounts.actAs", str(ctx.exception))
+
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_remove_instance_metadata_item_removes_only_target_key(
+      self, mock_compute
+  ):
+    """Verifies removing a metadata attribute preserves all other items."""
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_compute.Items.side_effect = lambda key, value: {
+        "key": key,
+        "value": value,
+    }
+    mock_compute.Metadata.side_effect = lambda fingerprint, items: {
+        "fingerprint": fingerprint,
+        "items": items,
+    }
+
+    keep_item = mock.MagicMock(key="keep-me", value="v1")
+    drop_item = mock.MagicMock(key="smve-root-bootstrap-ssh-key", value="k1")
+    mock_inst = mock.MagicMock()
+    mock_inst.metadata.fingerprint = "meta_fp_3"
+    mock_inst.metadata.items = [keep_item, drop_item]
+    mock_compute_inst.get.return_value = mock_inst
+    mock_op = mock.MagicMock()
+    mock_compute_inst.set_metadata.return_value = mock_op
+
+    self.client.remove_instance_metadata_item(
+        project="p",
+        zone="z",
+        instance_name="esxi-1",
+        key="smve-root-bootstrap-ssh-key",
+    )
+
+    mock_compute_inst.set_metadata.assert_called_once_with(
+        project="p",
+        zone="z",
+        instance="esxi-1",
+        metadata_resource={
+            "fingerprint": "meta_fp_3",
+            "items": [{"key": "keep-me", "value": "v1"}],
+        },
+    )
+    mock_op.result.assert_called_once_with(timeout=60)
+
+  @mock.patch("clients.gcp_client.compute_v1")
+  def test_remove_instance_metadata_item_noop_when_absent(self, mock_compute):
+    """Verifies remove_instance_metadata_item skips set_metadata if key is absent."""
+    mock_compute_inst = mock.MagicMock()
+    mock_compute.InstancesClient.return_value = mock_compute_inst
+    mock_inst = mock.MagicMock()
+    mock_inst.metadata.fingerprint = "meta_fp_4"
+    mock_inst.metadata.items = [mock.MagicMock(key="other", value="v")]
+    mock_compute_inst.get.return_value = mock_inst
+
+    self.client.remove_instance_metadata_item(
+        project="p",
+        zone="z",
+        instance_name="esxi-1",
+        key="smve-root-bootstrap-ssh-key",
+    )
+
+    mock_compute_inst.set_metadata.assert_not_called()
+
 
 if __name__ == "__main__":
   unittest.main()

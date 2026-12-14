@@ -110,6 +110,21 @@ class TestStringUtils(unittest.TestCase):
         # Explicitly verify it didn't throw complexity error (guards against message swapping)
         self.assertNotIn("fails complexity verification", str(ctx.exception))
 
+  def test_audit_password_control_characters_failure(self):
+    """Verifies ValidationError when password contains newlines or control characters."""
+    for bad_pwd in (
+        "ValidP@ss1!\nValidP@ss1!",
+        "ValidP@ss1!\rLine2",
+        "ValidP@ss1!\x00Null",
+        "ValidP@ss1!\tTab",
+    ):
+      with self.subTest(bad_pwd=repr(bad_pwd)):
+        with self.assertRaises(models.ValidationError) as ctx:
+          string_utils.audit_password(
+              "esxi_root", bad_pwd, min_len=7, max_len=39, min_classes=3
+          )
+        self.assertIn("control characters or newlines", str(ctx.exception))
+
   def test_parse_vcf_version_from_image_valid(self):
     """Verifies semantic version parsing from standard ESXi boot image names."""
     self.assertEqual(
