@@ -290,6 +290,14 @@ def sort_ips(ips: Sequence[str]) -> List[str]:
   return sorted(ips, key=ip_to_int)
 
 
+def is_contiguous_ips(sorted_ips: Sequence[str]) -> bool:
+  """Returns True if sorted_ips is non-empty, unique, and has no gaps."""
+  if not sorted_ips:
+    return False
+  ints = [ip_to_int(ip) for ip in sorted_ips]
+  return len(set(ints)) == len(ints) and ints[-1] - ints[0] + 1 == len(ints)
+
+
 def parse_ip_range(value: str) -> Tuple[str, str]:
   """Parses "START-END" into a validated (start, end) tuple."""
   parts = [p.strip() for p in value.split("-")]
@@ -832,6 +840,18 @@ def discover(snap: ProjectSnapshot, opts: Options) -> Topology:
           f"{label} IPs are not in the same order as vMotion IPs across hosts. VCF Installer "
           f"assigns IPs in host order, so hosts may get each other's {label} IP."
       )
+  for label, net_type, attr in (
+      ("vMotion", "VMOTION", "vmotion_ip"),
+      ("vSAN", "VSAN", "vsan_ip"),
+  ):
+    sorted_net_ips = sort_ips([getattr(h, attr) for h in hosts])
+    if not is_contiguous_ips(sorted_net_ips):
+      warnings.append(
+          f"{label} host IPs are not contiguous ({', '.join(sorted_net_ips)}), so "
+          f"networkSpecs[{net_type}] uses 'includeIpAddress' instead of "
+          "'includeIpAddressRanges'. Upload the JSON directly to VCF Installer "
+          "validation and avoid editing it in the wizard."
+      )
 
   # --- DNS server ----------------------------------------------------------
   # Cloud DNS inbound forwarding doesn't answer queries on L2 (ARP broadcast)
@@ -962,8 +982,14 @@ def _network_spec(
       "subnet": subnet.cidr,
       "gateway": subnet.gateway,
   }
-  if include_ips is not None:
-    spec["includeIpAddress"] = include_ips
+  if include_ips:
+    ordered_ips = sort_ips(include_ips)
+    if is_contiguous_ips(ordered_ips):
+      spec["includeIpAddressRanges"] = [
+          {"startIpAddress": ordered_ips[0], "endIpAddress": ordered_ips[-1]}
+      ]
+    else:
+      spec["includeIpAddress"] = ordered_ips
   spec.update({
       "vlanId": vlan_id,
       "mtu": DEFAULT_MTU,

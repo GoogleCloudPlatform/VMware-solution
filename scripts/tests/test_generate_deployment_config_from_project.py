@@ -283,10 +283,21 @@ class TestDiscoverHappyPath(unittest.TestCase):
     self.assertEqual(self.mgmt["dvsSpecs"][0]["networks"], ["MANAGEMENT", "VMOTION", "VSAN"])
     self.assertEqual(specs["MANAGEMENT"]["subnet"], "10.0.0.0/24")
     self.assertEqual(specs["MANAGEMENT"]["vlanId"], 0)
+    self.assertNotIn("includeIpAddress", specs["MANAGEMENT"])
+    self.assertNotIn("includeIpAddressRanges", specs["MANAGEMENT"])
     self.assertEqual(specs["VMOTION"]["vlanId"], 2)
-    self.assertEqual(specs["VMOTION"]["includeIpAddress"], ["10.0.1.2", "10.0.1.3", "10.0.1.4", "10.0.1.5"])
+    self.assertEqual(
+        specs["VMOTION"]["includeIpAddressRanges"],
+        [{"startIpAddress": "10.0.1.2", "endIpAddress": "10.0.1.5"}],
+    )
+    self.assertNotIn("includeIpAddress", specs["VMOTION"])
     self.assertEqual(specs["VSAN"]["vlanId"], 3)
     self.assertEqual(specs["VSAN"]["gateway"], "10.0.2.1")
+    self.assertEqual(
+        specs["VSAN"]["includeIpAddressRanges"],
+        [{"startIpAddress": "10.0.2.2", "endIpAddress": "10.0.2.5"}],
+    )
+    self.assertNotIn("includeIpAddress", specs["VSAN"])
 
   def test_default_sizes_and_options(self):
     self.assertTrue(self.mgmt["ceipEnabled"])
@@ -494,6 +505,51 @@ class TestDiscoverVariants(unittest.TestCase):
     vsan["networkIP"], other["networkIP"] = other["networkIP"], vsan["networkIP"]
     topo = gen.discover(snap, gen.Options())
     self.assertTrue(any("vSAN IPs are not in the same order" in w for w in topo.warnings))
+
+  def test_non_contiguous_vmotion_and_vsan_ips_use_include_list_and_warn(self):
+    snap = make_snapshot()
+    # Give vcf-node-2 (highest vMotion/vSAN IP) a gap on both VLAN 2 and VLAN 3.
+    node2 = [i for i in snap.instances if i["name"] == "vcf-node-2"][0]
+    for nic in node2["networkInterfaces"]:
+      if nic.get("vlan") == 2:
+        nic["networkIP"] = "10.0.1.10"
+      elif nic.get("vlan") == 3:
+        nic["networkIP"] = "10.0.2.10"
+    topo = gen.discover(snap, gen.Options())
+    mgmt = gen.build_management_config(topo)
+    specs = {s["networkType"]: s for s in mgmt["networkSpecs"]}
+    self.assertEqual(specs["VMOTION"]["includeIpAddress"], ["10.0.1.2", "10.0.1.3", "10.0.1.4", "10.0.1.10"])
+    self.assertNotIn("includeIpAddressRanges", specs["VMOTION"])
+    self.assertEqual(specs["VSAN"]["includeIpAddress"], ["10.0.2.2", "10.0.2.3", "10.0.2.4", "10.0.2.10"])
+    self.assertNotIn("includeIpAddressRanges", specs["VSAN"])
+    self.assertTrue(any("vMotion host IPs are not contiguous" in w and "wizard" in w for w in topo.warnings))
+    self.assertTrue(any("vSAN host IPs are not contiguous" in w and "wizard" in w for w in topo.warnings))
+
+  def test_mixed_contiguous_vmotion_and_non_contiguous_vsan(self):
+    snap = make_snapshot()
+    node2 = [i for i in snap.instances if i["name"] == "vcf-node-2"][0]
+    for nic in node2["networkInterfaces"]:
+      if nic.get("vlan") == 3:
+        nic["networkIP"] = "10.0.2.10"
+    topo = gen.discover(snap, gen.Options())
+    mgmt = gen.build_management_config(topo)
+    specs = {s["networkType"]: s for s in mgmt["networkSpecs"]}
+    self.assertEqual(
+        specs["VMOTION"]["includeIpAddressRanges"],
+        [{"startIpAddress": "10.0.1.2", "endIpAddress": "10.0.1.5"}],
+    )
+    self.assertNotIn("includeIpAddress", specs["VMOTION"])
+    self.assertEqual(specs["VSAN"]["includeIpAddress"], ["10.0.2.2", "10.0.2.3", "10.0.2.4", "10.0.2.10"])
+    self.assertNotIn("includeIpAddressRanges", specs["VSAN"])
+    self.assertFalse(any("vMotion host IPs are not contiguous" in w for w in topo.warnings))
+    self.assertTrue(any("vSAN host IPs are not contiguous" in w and "wizard" in w for w in topo.warnings))
+
+  def test_is_contiguous_ips_helper(self):
+    self.assertFalse(gen.is_contiguous_ips([]))
+    self.assertTrue(gen.is_contiguous_ips(["10.0.1.2"]))
+    self.assertTrue(gen.is_contiguous_ips(["10.0.1.2", "10.0.1.3", "10.0.1.4"]))
+    self.assertFalse(gen.is_contiguous_ips(["10.0.1.2", "10.0.1.4"]))
+    self.assertFalse(gen.is_contiguous_ips(["10.0.1.2", "10.0.1.2", "10.0.1.4"]))
 
   def test_tep_order_mismatch_warns(self):
     snap = make_snapshot()
